@@ -1,0 +1,341 @@
+openapi: "3.1.0"
+info:
+  title: Notion Runtime API
+  description: |
+    Runtime API of the Notion extension. It serves `GET /sync/status` to the Console page, which returns one workspace's counts, polling cursor and events by type from the project's own tables and makes no Notion call, and four operator routes that each make one Notion call through the platform's credential egress on the `notion-api` role: create a page, update a page's properties, append blocks to a page, and query a database. The credential is bound to the install in the Console and added by the platform; the extension holds none. The extension receives no webhooks (Notion offers none to public integrations) and does not poll Notion.
+
+    The operator routes need the project role PROJECT_ADMIN. Each builds the Notion request only from the fields listed here, within the limits listed here, and answers ids, addresses, times and a reduced set of property values only. A request body never changes an install setting, the destination or a header. Property values are title, rich_text (plain text), number, select, multi_select, date, checkbox, url and status. Errors have the form `{ "error": { "code", "message", "context" } }`.
+  version: "2.1.2"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/notion/v1"
+    description: Notion runtime API (project-scoped, v2.5.68 URL grammar)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The deployment's API host, filled from deployment config by the Console and CLI
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: sync
+    description: Console status
+  - name: pages
+    description: Notion pages and their blocks
+  - name: databases
+    description: Notion databases
+
+paths:
+
+  /sync/status:
+    get:
+      operationId: sync_status_get
+      x-k9o-method: "sync.status"
+      summary: Get the connection and sync state of one workspace
+      description: |
+        Reads the project's own tables; makes no Notion call. Never returns the
+        access token, its key id, the bot id or any stored row as is. When no sync
+        state or polling cursor row exists for the workspace, answers 200 with
+        `recorded: false` and zero counts.
+      tags: [sync]
+      parameters:
+        - name: workspaceId
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Sync state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SyncState" }
+        "400":
+          description: workspaceId missing
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /pages:
+    post:
+      operationId: pages_create
+      x-k9o-method: "pages.create"
+      summary: Create a Notion page
+      description: |
+        One Notion call. Needs the project role PROJECT_ADMIN. Name exactly one of `parent_database_id` and `parent_page_id`. Any other body field, including `icon`, `cover`, `host` and `url`, is ignored.
+      tags: [pages]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                parent_database_id: { type: string, pattern: "^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$", description: Parent database id. Exclusive with parent_page_id. }
+                parent_page_id: { type: string, pattern: "^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$", description: Parent page id. Exclusive with parent_database_id. }
+                properties: { $ref: "#/components/schemas/Properties" }
+                children:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  description: At most 100 blocks in the request, children included.
+                  items: { $ref: "#/components/schemas/Block" }
+      responses:
+        "201":
+          description: The created page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PageCreated" }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteError" }
+
+  /pages/{page_id}/update:
+    post:
+      operationId: pages_update
+      x-k9o-method: "pages.update"
+      summary: Update the properties of a Notion page
+      description: |
+        One Notion call. Needs the project role PROJECT_ADMIN. Only properties are sent. `archived`, `icon` and `cover` are not accepted and are ignored.
+      tags: [pages]
+      parameters:
+        - name: page_id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [properties]
+              properties:
+                properties: { $ref: "#/components/schemas/Properties" }
+      responses:
+        "200":
+          description: The updated page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: [string, "null"] }
+                  last_edited_time: { type: [string, "null"], format: date-time }
+                  archived: { type: [boolean, "null"] }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteError" }
+
+  /pages/{page_id}/blocks:
+    post:
+      operationId: pages_append_blocks
+      x-k9o-method: "pages.appendBlocks"
+      summary: Append blocks to a Notion page
+      description: |
+        One Notion call. Needs the project role PROJECT_ADMIN.
+      tags: [pages]
+      parameters:
+        - name: page_id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [blocks]
+              properties:
+                blocks:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  description: At most 100 blocks in the request, children included.
+                  items: { $ref: "#/components/schemas/Block" }
+                after: { type: string, description: Insert after this block id. }
+      responses:
+        "200":
+          description: The ids of the blocks created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [count, ids]
+                properties:
+                  count: { type: integer }
+                  ids:
+                    type: array
+                    items: { type: string }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteError" }
+
+  /databases/{database_id}/query:
+    post:
+      operationId: databases_query
+      x-k9o-method: "databases.query"
+      summary: Query a Notion database, one page of rows
+      description: |
+        One Notion call, which reads exactly one page of rows. The answer says whether there is a next page and gives its cursor; the caller asks for it. Needs the project role PROJECT_ADMIN. The Notion request carries `filter`, `sorts`, `page_size` and `start_cursor` and nothing else; any other body field is ignored. People, files, relation, formula and rollup properties, and the creator and last editor of a row, are left out of the answer.
+      tags: [databases]
+      parameters:
+        - name: database_id
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$" }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                filter:
+                  type: object
+                  additionalProperties: true
+                  description: Notion filter JSON. At most 8192 bytes serialised and 4 levels of nested objects.
+                sorts:
+                  type: array
+                  maxItems: 4
+                  items:
+                    type: object
+                    required: [direction]
+                    properties:
+                      property: { type: string, maxLength: 100 }
+                      timestamp: { type: string, enum: [created_time, last_edited_time] }
+                      direction: { type: string, enum: [ascending, descending] }
+                page_size: { type: integer, minimum: 1, maximum: 100, default: 50 }
+                start_cursor: { type: string, pattern: "^[A-Za-z0-9_-]{1,200}$", description: The next_cursor of a previous answer. }
+      responses:
+        "200":
+          description: One page of rows
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, has_more, next_cursor]
+                properties:
+                  rows:
+                    type: array
+                    items: { $ref: "#/components/schemas/Row" }
+                  has_more: { type: boolean }
+                  next_cursor: { type: [string, "null"] }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteError" }
+
+components:
+  schemas:
+
+    Properties:
+      type: object
+      maxProperties: 50
+      description: |
+        Property values by property name (1 to 100 characters). Each value has exactly one key, the property type, from: `title` and `rich_text` (a list of at most 100 `{ "text": { "content": "..." } }` items of at most 2000 characters, plain text), `number` (a number or null), `select` (`{ "name" }` or null), `multi_select` (a list of `{ "name" }`), `date` (`{ "start", "end", "time_zone" }` or null), `checkbox` (true or false), `url` (an http or https address of at most 2000 characters, or null) and `status` (`{ "name" }`). Any other type is refused.
+      additionalProperties:
+        type: object
+        additionalProperties: true
+
+    Block:
+      type: object
+      required: [type]
+      description: |
+        A block of type `paragraph`, `heading_1`, `heading_2`, `heading_3`, `bulleted_list_item`, `numbered_list_item`, `to_do` or `quote`, with its content under a key of the same name: `{ "type": "paragraph", "paragraph": { "rich_text": [ { "text": { "content": "..." } } ], "children": [] } }`. `to_do` also takes `checked`. A block holds `children` of the same kinds, one level deep.
+      properties:
+        type: { type: string, enum: [paragraph, heading_1, heading_2, heading_3, bulleted_list_item, numbered_list_item, to_do, quote] }
+      additionalProperties: true
+
+    PageCreated:
+      type: object
+      properties:
+        id: { type: [string, "null"] }
+        url: { type: string, description: "Present only when it is an https address on notion.so." }
+        created_time: { type: [string, "null"], format: date-time }
+
+    Row:
+      type: object
+      properties:
+        id: { type: [string, "null"] }
+        url: { type: string }
+        created_time: { type: [string, "null"], format: date-time }
+        last_edited_time: { type: [string, "null"], format: date-time }
+        archived: { type: [boolean, "null"] }
+        properties:
+          type: object
+          description: "By property name: `{ type, value }`. Text is joined to plain text of at most 2000 characters; select and status give the option name; date gives start, end and time_zone."
+          additionalProperties:
+            type: object
+            required: [type, value]
+            properties:
+              type: { type: string, enum: [title, rich_text, number, select, multi_select, date, checkbox, url, status] }
+              value: {}
+
+    RouteError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            context:
+              type: object
+              additionalProperties: true
+
+    K9oErrorEnvelope:
+      type: object
+      description: The error answer of `GET /sync/status`.
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        correlationId: { type: string }
+        details:
+          type: object
+          additionalProperties: true
+
+    SyncState:
+      type: object
+      description: |
+        Per-workspace connection and sync state, built from an allowlist of
+        notion_sync_state, notion_polling_cursor and the entity tables. Times are
+        epoch seconds.
+      required: [workspace_id, recorded, workspace_name, page_count, database_count, database_row_count, comment_count, per_event_type]
+      properties:
+        workspace_id: { type: string }
+        recorded: { type: boolean, description: "False when no sync state or polling cursor row exists." }
+        workspace_name: { type: string }
+        installed_at: { type: integer, format: int64 }
+        last_polled_at: { type: integer, format: int64 }
+        polling_cursor: { type: string, description: "ISO timestamp cursor of latest last_edited_time seen" }
+        page_count: { type: integer }
+        database_count: { type: integer }
+        database_row_count: { type: integer }
+        comment_count: { type: integer }
+        per_event_type:
+          type: array
+          items:
+            type: object
+            required: [event_type, events_consumed]
+            properties:
+              event_type: { type: string }
+              events_consumed: { type: integer }
+              last_event_at: { type: integer, format: int64 }
